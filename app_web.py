@@ -1,6 +1,7 @@
 """
 Application Web d'Analyse Financière
-Adaptée pour PC, Tablette et Smartphone (iOS/Android)
+Format Comptable Réel (Séparateur de milliers + Devise + Formats Pro)
+Compatible PC, Tablette et Smartphone
 """
 
 import streamlit as st
@@ -8,7 +9,6 @@ import yfinance as yf
 import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
-import matplotlib.ticker as mticker
 import io
 from datetime import datetime
 
@@ -28,16 +28,53 @@ st.set_page_config(
 plt.style.use('dark_background')
 
 
-# --- Fonction d'extraction sécurisée ---
-def extraire_ligne(df, aliases):
-    if df is None or df.empty:
-        return None
-    for alias in aliases:
-        if alias in df.index:
-            return df.loc[alias]
-    return None
+# =========================================================================
+# FONCTIONS DE FORMATAGE COMPTABLE
+# =========================================================================
+def formater_cellule_comptable(val, devise="$"):
+    """Formate un nombre unique en écriture comptable (ex: 1 234 567 $)."""
+    if pd.isna(val) or val is None or (isinstance(val, (int, float)) and np.isnan(val)):
+        return " - "
+    if isinstance(val, (int, float, np.number)):
+        if abs(val) < 0.001 and val != 0:
+            return " - "
+        val_abs = abs(val)
+        txt = f"{val_abs:,.0f}".replace(",", " ")
+        if val < 0:
+            return f"({txt} {devise})"
+        else:
+            return f"{txt} {devise}"
+    return str(val)
 
-def formater_valeur(val, devise="$", type_val="devise"):
+
+def formater_dataframe_comptable(df, devise="$", is_trim=False):
+    """Transforme un DataFrame avec des nombres bruts en tableau comptable lisible."""
+    if df is None or df.empty:
+        return df
+    
+    df_formate = df.copy()
+    
+    # 1. Formatage des dates en en-têtes
+    cols_formatees = []
+    for col in df_formate.columns:
+        if hasattr(col, 'strftime'):
+            if is_trim:
+                t = (col.month - 1) // 3 + 1
+                cols_formatees.append(f"T{t} {col.strftime('%Y')}")
+            else:
+                cols_formatees.append(col.strftime('%Y'))
+        else:
+            cols_formatees.append(str(col))
+    df_formate.columns = cols_formatees
+
+    # 2. Application du format comptable à chaque cellule
+    for col in df_formate.columns:
+        df_formate[col] = df_formate[col].apply(lambda x: formater_cellule_comptable(x, devise))
+        
+    return df_formate
+
+
+def formater_valeur_kpi(val, devise="$", type_val="devise"):
     if pd.isna(val) or val is None:
         return "N/A"
     abs_v = abs(val)
@@ -53,7 +90,18 @@ def formater_valeur(val, devise="$", type_val="devise"):
     return f"{signe}{abs_v:.2f} {devise}"
 
 
-# --- BARRE LATÉRALE (Filtres) ---
+def extraire_ligne(df, aliases):
+    if df is None or df.empty:
+        return None
+    for alias in aliases:
+        if alias in df.index:
+            return df.loc[alias]
+    return None
+
+
+# =========================================================================
+# BARRE LATÉRALE (Filtres & Options)
+# =========================================================================
 st.sidebar.title("📊 Finance Pro")
 ticker_input = st.sidebar.text_input("Symbole Ticker (ex: AAPL, NVDA, MC.PA)", value="AAPL").upper().strip()
 
@@ -63,13 +111,14 @@ is_trim = (mode_freq == "⏱️ Trimestriel")
 zoom_cours = st.sidebar.selectbox("Période boursière :", ["1M", "6M", "1A", "5A", "MAX (IPO)"], index=2)
 
 
-# --- CHARGEMENT DES DONNÉES ---
+# =========================================================================
+# CHARGEMENT DES DONNÉES (EN CACHE)
+# =========================================================================
 @st.cache_data(ttl=3600)
 def charger_donnees(ticker, zoom):
     entreprise = yf.Ticker(ticker)
     info = entreprise.info
     
-    # Prise de cours
     period_map = {"1M": "1mo", "6M": "6mo", "1A": "1y", "5A": "5y", "MAX (IPO)": "max"}
     hist = entreprise.history(period=period_map.get(zoom, "1y"))
     
@@ -83,6 +132,71 @@ def charger_donnees(ticker, zoom):
     
     return info, hist, fin_a, bs_a, cf_a, fin_t, bs_t, cf_t
 
+
+# =========================================================================
+# GENERATION DU EXCEL EN MÉMOIRE POUR STREAMLIT
+# =========================================================================
+def generer_excel_bytes(ticker, info, fin_a, bs_a, cf_a, fin_t, bs_t, cf_t, hist):
+    output = io.BytesIO()
+    devise_loc = info.get('currency', '$')
+    
+    with pd.ExcelWriter(output, engine='openpyxl') as writer:
+        if fin_a is not None and not fin_a.empty: fin_a.to_excel(writer, sheet_name="Résultat (Annuel)")
+        if bs_a is not None and not bs_a.empty: bs_a.to_excel(writer, sheet_name="Bilan (Annuel)")
+        if cf_a is not None and not cf_a.empty: cf_a.to_excel(writer, sheet_name="Trésorerie (Annuel)")
+        if fin_t is not None and not fin_t.empty: fin_t.to_excel(writer, sheet_name="Résultat (Trimestriel)")
+        if bs_t is not None and not bs_t.empty: bs_t.to_excel(writer, sheet_name="Bilan (Trimestriel)")
+        if cf_t is not None and not cf_t.empty: cf_t.to_excel(writer, sheet_name="Trésorerie (Trimestriel)")
+        if hist is not None and not hist.empty:
+            h = hist.copy()
+            h.index = h.index.strftime('%Y-%m-%d')
+            h.to_excel(writer, sheet_name="Historique Cours")
+        infos_df = pd.DataFrame(list(info.items()), columns=['Indicateur', 'Valeur'])
+        infos_df.to_excel(writer, sheet_name="Informations Clés", index=False)
+
+    output.seek(0)
+    wb = openpyxl.load_workbook(output)
+    
+    # Formats openpyxl
+    header_fill = PatternFill(start_color="1F4E79", end_color="1F4E79", fill_type="solid")
+    header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    index_fill = PatternFill(start_color="F2F2F2", end_color="F2F2F2", fill_type="solid")
+    index_font = Font(name="Calibri", size=10, bold=True, color="000000")
+    data_font = Font(name="Calibri", size=10, color="000000")
+    thin_border = Border(left=Side(style='thin', color='D9D9D9'), right=Side(style='thin', color='D9D9D9'), top=Side(style='thin', color='D9D9D9'), bottom=Side(style='thin', color='D9D9D9'))
+    FORMAT_COMPTABILITE = '_-* #,##0_-;[Red](* #,##0_);_-* "-"_-;_-@_-'
+
+    for sheet in wb.sheetnames:
+        ws = wb[sheet]
+        for row in ws.iter_rows():
+            for cell in row:
+                cell.border = thin_border
+                if cell.row == 1:
+                    cell.fill = header_fill
+                    cell.font = header_font
+                    cell.alignment = Alignment(horizontal="center", vertical="center")
+                elif cell.column == 1:
+                    cell.fill = index_fill
+                    cell.font = index_font
+                else:
+                    cell.font = data_font
+                    if isinstance(cell.value, (int, float)):
+                        cell.number_format = FORMAT_COMPTABILITE
+
+        for col in ws.columns:
+            max_len = max(len(str(cell.value or '')) for cell in col)
+            col_letter = get_column_letter(col[0].column)
+            ws.column_dimensions[col_letter].width = max(max_len + 3, 14)
+            
+    final_output = io.BytesIO()
+    wb.save(final_output)
+    final_output.seek(0)
+    return final_output
+
+
+# =========================================================================
+# APPLICATION PRINCIPALE
+# =========================================================================
 if ticker_input:
     try:
         with st.spinner(f"Chargement des données pour {ticker_input}..."):
@@ -93,29 +207,32 @@ if ticker_input:
         
         st.title(f"{nom_entreprise} ({ticker_input})")
         
-        # Sélection des DF selon fréquence
+        # Sélection des DataFrames selon fréquence
         cr = fin_t if is_trim else fin_a
         bs = bs_t if is_trim else bs_a
         cf = cf_t if is_trim else cf_a
+
+        # Bouton d'export Excel dans la barre latérale
+        excel_data = generer_excel_bytes(ticker_input, info, fin_a, bs_a, cf_a, fin_t, bs_t, cf_t, hist)
+        st.sidebar.download_button(
+            label="💾 Télécharger l'Excel Pro",
+            data=excel_data,
+            file_name=f"Rapport_Comptable_{ticker_input}_{datetime.now().strftime('%Y%m%d')}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
         
-        # --- CARTES KPIs EN HAUT ---
+        # --- CARTES KPIs ---
         col1, col2, col3, col4, col5, col6 = st.columns(6)
-        
         prix = info.get('currentPrice') or info.get('regularMarketPrice', 'N/A')
         col1.metric("Prix Actuel", f"{prix} {devise}")
-        
         cap = info.get('marketCap')
-        col2.metric("Cap. Boursière", formater_valeur(cap, devise))
-        
+        col2.metric("Cap. Boursière", formater_valeur_kpi(cap, devise))
         per = info.get('trailingPE')
         col3.metric("PER (P/E)", f"{per:.2f}x" if per and not np.isnan(per) else "N/A")
-        
         eps = info.get('trailingEps')
         col4.metric("BPA (EPS)", f"{eps:.2f} {devise}" if eps and not np.isnan(eps) else "N/A")
-        
         div = info.get('dividendYield')
         col5.metric("Dividende", f"{div*100:.2f}%" if div and not np.isnan(div) else "0.00%")
-        
         beta = info.get('beta')
         col6.metric("Beta", f"{beta:.2f}" if beta and not np.isnan(beta) else "N/A")
 
@@ -125,10 +242,10 @@ if ticker_input:
             "📊 Revenus & Marges", 
             "🏦 Bilan & Trésorerie", 
             "💡 Analyse & Ratios", 
-            "📋 Données Brutes"
+            "📋 Données Brutes (Format Comptable)"
         ])
 
-        # === 1. ONGLETS COURS ===
+        # === 1. ONGLET COURS ===
         with tab_cours:
             if not hist.empty:
                 fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 6), dpi=100, height_ratios=[3, 1], facecolor="#0E1117")
@@ -147,7 +264,7 @@ if ticker_input:
                 ax2.grid(True, alpha=0.15)
                 st.pyplot(fig)
 
-        # === 2. ONGLETS REVENUS & MARGES ===
+        # === 2. ONGLET REVENUS & MARGES ===
         with tab_res:
             row_ca = extraire_ligne(cr, ['Total Revenue', 'Revenue', 'TotalRevenue'])
             if cr is not None and not cr.empty and row_ca is not None:
@@ -180,7 +297,7 @@ if ticker_input:
                     ax2.grid(True, alpha=0.15)
                 st.pyplot(fig)
 
-        # === 3. ONGLETS BILAN & CASH FLOW ===
+        # === 3. ONGLET BILAN & CASH FLOW ===
         with tab_bilan:
             if bs is not None and not bs.empty:
                 fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(12, 5), dpi=100, facecolor="#0E1117")
@@ -210,7 +327,7 @@ if ticker_input:
                     ax2.grid(True, alpha=0.15)
                 st.pyplot(fig)
 
-        # === 4. ONGLETS RATIOS ===
+        # === 4. ONGLET RATIOS ===
         with tab_ratios:
             st.subheader("💡 Analyse Fondamentale & Ratios Clés")
             
@@ -231,25 +348,27 @@ if ticker_input:
 
             ratios = [
                 ("PER (Price to Earnings)", f"{per:.2f}x" if per else "N/A", "Nombre d'années de bénéfices payées par le marché."),
-                ("Marge Nette", formater_valeur((ni/rev) if ni and rev else info.get('profitMargins'), devise, "pourcent"), "Pourcentage du CA transformé en bénéfice net."),
-                ("ROE (Rentabilité Capitaux Propres)", formater_valeur((ni/eq) if ni and eq else info.get('returnOnEquity'), devise, "pourcent"), "Bénéfice généré par euro investi par les actionnaires."),
-                ("ROA (Rentabilité Actifs)", formater_valeur((ni/ast) if ni and ast else info.get('returnOnAssets'), devise, "pourcent"), "Efficacité de l'utilisation des actifs."),
-                ("Ratio de Liquidité", formater_valeur((ca_a/cl_l) if ca_a and cl_l else info.get('currentRatio'), devise, "ratio"), "Capacité à rembourser les dettes à court terme (> 1 = Saisin)."),
-                ("Free Cash Flow", formater_valeur((op_c+cap_e) if op_c and cap_e else info.get('freeCashflow'), devise), "Argent réel restant après investissements matériels.")
+                ("Marge Nette", formater_valeur_kpi((ni/rev) if ni and rev else info.get('profitMargins'), devise, "pourcent"), "Pourcentage du CA transformé en bénéfice net."),
+                ("ROE (Rentabilité Capitaux Propres)", formater_valeur_kpi((ni/eq) if ni and eq else info.get('returnOnEquity'), devise, "pourcent"), "Bénéfice généré par euro investi par les actionnaires."),
+                ("ROA (Rentabilité Actifs)", formater_valeur_kpi((ni/ast) if ni and ast else info.get('returnOnAssets'), devise, "pourcent"), "Efficacité de l'utilisation des actifs."),
+                ("Ratio de Liquidité", formater_valeur_kpi((ca_a/cl_l) if ca_a and cl_l else info.get('currentRatio'), devise, "ratio"), "Capacité à rembourser les dettes à court terme (> 1 = Saisin)."),
+                ("Free Cash Flow", formater_valeur_kpi((op_c+cap_e) if op_c and cap_e else info.get('freeCashflow'), devise), "Argent réel restant après investissements matériels.")
             ]
 
             for nom, val, desc in ratios:
                 with st.expander(f"**{nom}** : :green[{val}]"):
                     st.write(desc)
 
-        # === 5. DONNÉES BRUTES ===
+        # === 5. ONGLET DONNÉES BRUTES (FORMAT COMPTABLE ÉLÉGANT) ===
         with tab_raw:
-            st.subheader("Compte de Résultat")
-            st.dataframe(cr)
-            st.subheader("Bilan")
-            st.dataframe(bs)
-            st.subheader("Trésorerie")
-            st.dataframe(cf)
+            st.subheader("Compte de Résultat (Format Comptable)")
+            st.dataframe(formater_dataframe_comptable(cr, devise, is_trim), use_container_width=True)
+            
+            st.subheader("Bilan Comptable")
+            st.dataframe(formater_dataframe_comptable(bs, devise, is_trim), use_container_width=True)
+            
+            st.subheader("Flux de Trésorerie")
+            st.dataframe(formater_dataframe_comptable(cf, devise, is_trim), use_container_width=True)
 
     except Exception as e:
         st.error(f"Erreur de chargement : {e}")
