@@ -1,6 +1,6 @@
 """
 Application Web d'Analyse Financière - Version Pro Enrichie
-Format Comptable (M / Mds) + Comparaison + PDF + Dividendes + Analystes + Actualités
+Favoris + Actualités + Format M/Mds + Comparaison + PDF + Dividendes + Analystes
 Compatible PC, Tablette et Smartphone
 """
 
@@ -10,6 +10,8 @@ import pandas as pd
 import numpy as np
 import matplotlib.pyplot as plt
 import io
+import json
+import os
 from datetime import datetime
 
 import openpyxl
@@ -38,6 +40,62 @@ st.set_page_config(
 )
 
 plt.style.use('dark_background')
+
+# Fichier de persistance des favoris
+FAV_FILE = "favorites.json"
+
+
+# =========================================================================
+# FAVORIS (persistance locale)
+# =========================================================================
+def charger_favoris():
+    """Charge les favoris depuis le fichier JSON."""
+    if os.path.exists(FAV_FILE):
+        try:
+            with open(FAV_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, list):
+                # Ancien format: simple liste de tickers
+                return [{"ticker": t, "name": t} for t in data]
+            if isinstance(data, dict) and "favorites" in data:
+                return data["favorites"]
+        except Exception:
+            pass
+    return []
+
+
+def sauvegarder_favoris(favoris):
+    """Sauvegarde les favoris dans le fichier JSON."""
+    try:
+        with open(FAV_FILE, "w", encoding="utf-8") as f:
+            json.dump({"favorites": favoris, "updated": datetime.now().isoformat()}, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        st.sidebar.warning(f"Impossible de sauvegarder les favoris : {e}")
+
+
+def est_favori(ticker, favoris):
+    return any(f.get("ticker") == ticker for f in favoris)
+
+
+def ajouter_favori(ticker, name, favoris):
+    if not est_favori(ticker, favoris):
+        favoris.append({"ticker": ticker, "name": name or ticker, "added": datetime.now().strftime("%Y-%m-%d")})
+        sauvegarder_favoris(favoris)
+    return favoris
+
+
+def retirer_favori(ticker, favoris):
+    favoris = [f for f in favoris if f.get("ticker") != ticker]
+    sauvegarder_favoris(favoris)
+    return favoris
+
+
+# Init session state favoris
+if "favoris" not in st.session_state:
+    st.session_state.favoris = charger_favoris()
+
+if "ticker_from_fav" not in st.session_state:
+    st.session_state.ticker_from_fav = None
 
 
 # =========================================================================
@@ -155,7 +213,6 @@ def safe_get(info, key, default=None):
 
 
 def normaliser_articles(news_raw, max_articles=15):
-    """Normalise les news yfinance (formats variables) en liste de dicts propres."""
     if not news_raw:
         return []
 
@@ -245,6 +302,43 @@ def normaliser_articles(news_raw, max_articles=15):
 st.sidebar.title("📊 Finance Pro")
 st.sidebar.caption("Analyse fondamentale & technique")
 
+# ----- FAVORIS -----
+st.sidebar.markdown("### ⭐ Mes favoris")
+favoris = st.session_state.favoris
+
+if favoris:
+    st.sidebar.caption(f"{len(favoris)} action(s) enregistrée(s)")
+    # Affichage en boutons cliquables
+    fav_labels = [f"{f.get('name', f['ticker'])} ({f['ticker']})" for f in favoris]
+    fav_tickers = [f["ticker"] for f in favoris]
+
+    # Grille de boutons favoris
+    cols_per_row = 1
+    for i, fav in enumerate(favoris):
+        c1, c2 = st.sidebar.columns([4, 1])
+        with c1:
+            if st.button(
+                f"📌 {fav.get('name', fav['ticker'])} ({fav['ticker']})",
+                key=f"fav_btn_{fav['ticker']}",
+                use_container_width=True
+            ):
+                st.session_state.ticker_from_fav = fav["ticker"]
+                st.rerun()
+        with c2:
+            if st.button("🗑️", key=f"del_fav_{fav['ticker']}", help="Retirer des favoris"):
+                st.session_state.favoris = retirer_favori(fav["ticker"], st.session_state.favoris)
+                st.rerun()
+else:
+    st.sidebar.caption("Aucun favori · ajoutez-en via le bouton ⭐")
+
+if favoris and st.sidebar.button("🗑️ Vider tous les favoris", use_container_width=True):
+    st.session_state.favoris = []
+    sauvegarder_favoris([])
+    st.rerun()
+
+st.sidebar.markdown("---")
+
+# ----- SÉLECTION -----
 st.sidebar.markdown("### ⭐ Sélection rapide")
 watchlist = {
     "🍎 Apple": "AAPL",
@@ -263,7 +357,15 @@ choix_rapide = st.sidebar.selectbox(
     ["-- Saisie manuelle --"] + list(watchlist.keys())
 )
 
-default_ticker = watchlist[choix_rapide] if choix_rapide != "-- Saisie manuelle --" else "AAPL"
+# Priorité : clic favori > watchlist > saisie
+if st.session_state.ticker_from_fav:
+    default_ticker = st.session_state.ticker_from_fav
+    st.session_state.ticker_from_fav = None  # reset après usage
+elif choix_rapide != "-- Saisie manuelle --":
+    default_ticker = watchlist[choix_rapide]
+else:
+    default_ticker = "AAPL"
+
 ticker_input = st.sidebar.text_input(
     "Ou saisir un ticker (ex: AAPL, MC.PA)",
     value=default_ticker
@@ -297,11 +399,18 @@ st.sidebar.markdown("### 🔍 Comparaison")
 mode_comparaison = st.sidebar.checkbox("Activer la comparaison")
 tickers_compare = []
 if mode_comparaison:
+    # Préremplir avec les favoris si disponibles
+    prefill = ", ".join(
+        [f["ticker"] for f in favoris if f["ticker"] != ticker_input][:3]
+    ) or "MSFT, GOOGL"
     tickers_str = st.sidebar.text_input(
         "Tickers à comparer (ex: MSFT, GOOGL)",
-        "MSFT, GOOGL"
+        prefill
     )
     tickers_compare = [t.strip().upper() for t in tickers_str.split(",") if t.strip()]
+
+    if favoris and st.sidebar.button("⭐ Comparer tous les favoris"):
+        tickers_compare = [f["ticker"] for f in favoris if f["ticker"] != ticker_input]
 
 
 # =========================================================================
@@ -527,13 +636,31 @@ try:
 
     nom_entreprise = safe_get(info, 'longName', ticker_input)
     devise = safe_get(info, 'currency', '$')
+    nom_court = safe_get(info, 'shortName', nom_entreprise)
 
-    st.title(f"{nom_entreprise} ({ticker_input})")
-    st.caption(
-        f"📍 {safe_get(info, 'country', '')} | "
-        f"🏭 {safe_get(info, 'sector', '')} | "
-        f"⚙️ {safe_get(info, 'industry', '')}"
-    )
+    # ----- En-tête + bouton favori -----
+    col_title, col_fav = st.columns([5, 1])
+    with col_title:
+        st.title(f"{nom_entreprise} ({ticker_input})")
+        st.caption(
+            f"📍 {safe_get(info, 'country', '')} | "
+            f"🏭 {safe_get(info, 'sector', '')} | "
+            f"⚙️ {safe_get(info, 'industry', '')}"
+        )
+    with col_fav:
+        st.write("")  # petit espace vertical
+        st.write("")
+        deja_fav = est_favori(ticker_input, st.session_state.favoris)
+        if deja_fav:
+            if st.button("⭐ Retirer des favoris", use_container_width=True, type="secondary"):
+                st.session_state.favoris = retirer_favori(ticker_input, st.session_state.favoris)
+                st.rerun()
+        else:
+            if st.button("☆ Ajouter aux favoris", use_container_width=True, type="primary"):
+                st.session_state.favoris = ajouter_favori(
+                    ticker_input, nom_court, st.session_state.favoris
+                )
+                st.rerun()
 
     cr = fin_t if is_trim else fin_a
     bs = bs_t if is_trim else bs_a
@@ -869,62 +996,32 @@ try:
         cap_e = get_v(cf, ['Capital Expenditure', 'Capital Expenditures'])
 
         ratios = [
-            (
-                "PER (Price to Earnings)",
-                f"{per:.2f}x" if per else "N/A",
-                "Nombre d'années de bénéfices payées par le marché."
-            ),
-            (
-                "Marge Nette",
-                formater_valeur_kpi(
-                    (ni / rev) if ni and rev else safe_get(info, 'profitMargins'),
-                    devise, "pourcent"
-                ),
-                "Pourcentage du CA transformé en bénéfice net."
-            ),
-            (
-                "ROE (Rentabilité Capitaux Propres)",
-                formater_valeur_kpi(
-                    (ni / eq) if ni and eq else safe_get(info, 'returnOnEquity'),
-                    devise, "pourcent"
-                ),
-                "Bénéfice généré par euro investi par les actionnaires."
-            ),
-            (
-                "ROA (Rentabilité Actifs)",
-                formater_valeur_kpi(
-                    (ni / ast) if ni and ast else safe_get(info, 'returnOnAssets'),
-                    devise, "pourcent"
-                ),
-                "Efficacité de l'utilisation des actifs."
-            ),
-            (
-                "Ratio de Liquidité",
-                formater_valeur_kpi(
-                    (ca_a / cl_l) if ca_a and cl_l else safe_get(info, 'currentRatio'),
-                    devise, "ratio"
-                ),
-                "Capacité à rembourser les dettes à court terme (> 1 = sain)."
-            ),
-            (
-                "Free Cash Flow",
-                formater_valeur_kpi(
-                    (op_c + cap_e) if op_c is not None and cap_e is not None
-                    else safe_get(info, 'freeCashflow'),
-                    devise
-                ),
-                "Argent réel restant après investissements matériels."
-            ),
-            (
-                "Debt / Equity",
-                formater_valeur_kpi(safe_get(info, 'debtToEquity'), devise, "ratio"),
-                "Endettement par rapport aux capitaux propres."
-            ),
-            (
-                "Price / Book",
-                formater_valeur_kpi(safe_get(info, 'priceToBook'), devise, "ratio"),
-                "Prix par rapport à la valeur comptable."
-            ),
+            ("PER (Price to Earnings)", f"{per:.2f}x" if per else "N/A",
+             "Nombre d'années de bénéfices payées par le marché."),
+            ("Marge Nette",
+             formater_valeur_kpi((ni / rev) if ni and rev else safe_get(info, 'profitMargins'), devise, "pourcent"),
+             "Pourcentage du CA transformé en bénéfice net."),
+            ("ROE (Rentabilité Capitaux Propres)",
+             formater_valeur_kpi((ni / eq) if ni and eq else safe_get(info, 'returnOnEquity'), devise, "pourcent"),
+             "Bénéfice généré par euro investi par les actionnaires."),
+            ("ROA (Rentabilité Actifs)",
+             formater_valeur_kpi((ni / ast) if ni and ast else safe_get(info, 'returnOnAssets'), devise, "pourcent"),
+             "Efficacité de l'utilisation des actifs."),
+            ("Ratio de Liquidité",
+             formater_valeur_kpi((ca_a / cl_l) if ca_a and cl_l else safe_get(info, 'currentRatio'), devise, "ratio"),
+             "Capacité à rembourser les dettes à court terme (> 1 = sain)."),
+            ("Free Cash Flow",
+             formater_valeur_kpi(
+                 (op_c + cap_e) if op_c is not None and cap_e is not None else safe_get(info, 'freeCashflow'),
+                 devise
+             ),
+             "Argent réel restant après investissements matériels."),
+            ("Debt / Equity",
+             formater_valeur_kpi(safe_get(info, 'debtToEquity'), devise, "ratio"),
+             "Endettement par rapport aux capitaux propres."),
+            ("Price / Book",
+             formater_valeur_kpi(safe_get(info, 'priceToBook'), devise, "ratio"),
+             "Prix par rapport à la valeur comptable."),
         ]
 
         for nom, val, desc in ratios:
