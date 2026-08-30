@@ -1,7 +1,7 @@
 """
-Application Web d'Analyse Financière - Version Pro MAX (Corrigée)
+Application Web d'Analyse Financière - Version Pro MAX FINALE
 Favoris + Actualités + Format M/Mds + Comparaison + PDF 
-+ Screener + Score Qualité (Radar) + Historique Ratios + Alertes + Earnings
++ Screener + Score Qualité (Radar) + Historique Ratios (double axe) + Alertes + Earnings
 Compatible PC, Tablette et Smartphone
 """
 
@@ -88,7 +88,7 @@ def check_alertes():
         except Exception: pass
 
 # =========================================================================
-# FONCTIONS UTILITAIRES & FORMATAGE (CORRIGÉES)
+# FONCTIONS UTILITAIRES & FORMATAGE
 # =========================================================================
 def formater_label_date(col, is_trim=False):
     if hasattr(col, 'strftime'):
@@ -514,8 +514,10 @@ if ticker_input:
     with c3:
         cal = data_supp.get("calendar")
         if isinstance(cal, dict) and 'Earnings Date' in cal:
-            date_ear = cal['Earnings Date'][0].strftime('%d/%m/%Y')
-            st.info(f"📅 Résultats : **{date_ear}**")
+            try:
+                date_ear = cal['Earnings Date'][0].strftime('%d/%m/%Y')
+                st.info(f"📅 Résultats : **{date_ear}**")
+            except Exception: pass
 
     # EXPORTS
     st.sidebar.markdown("---")
@@ -664,7 +666,7 @@ if ticker_input:
             dt_bs["Free Cash Flow"] = fcf_vals_table
             st.dataframe(pd.DataFrame(dt_bs, index=labels).T, use_container_width=True)
 
-    # 4. RATIOS & FORMULES + HISTORIQUE
+    # 4. RATIOS & FORMULES + HISTORIQUE AVEC DOUBLE AXE
     with tab_ratios:
         st.subheader("Analyse Fondamentale & Formules")
         rev = extraire_ligne(cr, ['Total Revenue'])
@@ -694,19 +696,112 @@ if ticker_input:
                 st.caption(f"🧮 *Formule : {r['formule']}*")
                 st.write(r['desc'])
 
-        if not fin_a.empty and not bs_a.empty and ni is not None and rev is not None and eq is not None:
-            st.markdown("---")
-            st.subheader("📈 Historique de la Rentabilité (4 ans)")
-            cols4 = list(reversed(fin_a.columns[:4]))
-            labels4 = [formater_label_date(c) for c in cols4]
-            h_marge = [(ni[c]/rev[c])*100 if pd.notna(ni[c]) and rev[c]!=0 else 0 for c in cols4]
-            h_roe = [(ni[c]/eq[c])*100 if pd.notna(ni[c]) and pd.notna(eq[c]) and eq[c]!=0 else 0 for c in cols4]
-            fig, ax = plt.subplots(figsize=(10, 3), facecolor="#0E1117")
-            ax.set_facecolor("#161B22")
-            ax.plot(labels4, h_marge, 'o-', color="#EBCB8B", label="Marge Nette (%)", linewidth=2)
-            ax.plot(labels4, h_roe, 's-', color="#A3BE8C", label="ROE (%)", linewidth=2)
-            ax.legend(); ax.grid(True, alpha=0.15)
-            st.pyplot(fig)
+        # --- Historique de la rentabilité (double axe Y) ---
+        if not fin_a.empty and not bs_a.empty:
+            row_ni_h = extraire_ligne(fin_a, ['Net Income', 'NetIncome', 'Net Income Common Stockholders'])
+            row_rev_h = extraire_ligne(fin_a, ['Total Revenue', 'Revenue', 'TotalRevenue'])
+            row_eq_h = extraire_ligne(bs_a, ['Stockholders Equity', 'Total Stockholder Equity', 'Common Stock Equity', 'Total Equity'])
+
+            if row_ni_h is not None and row_rev_h is not None and row_eq_h is not None:
+                st.markdown("---")
+                st.subheader("📈 Historique de la Rentabilité (4 ans)")
+
+                cols4 = list(reversed(list(fin_a.columns[:4])))
+                cols4 = [c for c in cols4 if c in row_ni_h.index and c in row_rev_h.index]
+                labels4 = [formater_label_date(c) for c in cols4]
+
+                h_marge = []
+                h_roe = []
+                for c in cols4:
+                    if pd.notna(row_ni_h[c]) and pd.notna(row_rev_h[c]) and row_rev_h[c] != 0:
+                        h_marge.append((row_ni_h[c] / row_rev_h[c]) * 100.0)
+                    else:
+                        h_marge.append(np.nan)
+
+                    if c in row_eq_h.index and pd.notna(row_ni_h[c]) and pd.notna(row_eq_h[c]) and row_eq_h[c] != 0:
+                        h_roe.append((row_ni_h[c] / row_eq_h[c]) * 100.0)
+                    else:
+                        h_roe.append(np.nan)
+
+                fig, ax1 = plt.subplots(figsize=(10, 4), dpi=100, facecolor="#0E1117")
+                ax1.set_facecolor("#161B22")
+
+                # Courbe 1 : Marge Nette (axe gauche)
+                line1 = ax1.plot(
+                    labels4, h_marge, 'o-', color="#EBCB8B",
+                    label="Marge Nette (%)", linewidth=2.5, markersize=8
+                )
+                ax1.set_ylabel("Marge Nette (%)", color="#EBCB8B")
+                ax1.tick_params(axis='y', labelcolor="#EBCB8B", colors="white")
+                ax1.tick_params(axis='x', colors="white")
+
+                # Échelle Y1 avec padding
+                m_valid = [v for v in h_marge if pd.notna(v) and np.isfinite(v)]
+                if m_valid:
+                    m_min, m_max = min(m_valid), max(m_valid)
+                    m_pad = max(2.0, (m_max - m_min) * 0.25)
+                    y1_min, y1_max = m_min - m_pad, m_max + m_pad
+                    if y1_min == y1_max:
+                        y1_min -= 5
+                        y1_max += 5
+                    ax1.set_ylim(y1_min, y1_max)
+                    if y1_min < 0 < y1_max:
+                        ax1.axhline(0, color="#F85149", linestyle="--", alpha=0.5, linewidth=1)
+
+                # Courbe 2 : ROE (axe droit)
+                ax2 = ax1.twinx()
+                line2 = ax2.plot(
+                    labels4, h_roe, 's-', color="#A3BE8C",
+                    label="ROE (%)", linewidth=2.5, markersize=8
+                )
+                ax2.set_ylabel("ROE (%)", color="#A3BE8C")
+                ax2.tick_params(axis='y', labelcolor="#A3BE8C")
+
+                r_valid = [v for v in h_roe if pd.notna(v) and np.isfinite(v)]
+                if r_valid:
+                    r_min, r_max = min(r_valid), max(r_valid)
+                    r_pad = max(2.0, (r_max - r_min) * 0.25)
+                    y2_min, y2_max = r_min - r_pad, r_max + r_pad
+                    if y2_min == y2_max:
+                        y2_min -= 5
+                        y2_max += 5
+                    ax2.set_ylim(y2_min, y2_max)
+                    if y2_min < 0 < y2_max:
+                        ax2.axhline(0, color="#F85149", linestyle=":", alpha=0.35, linewidth=1)
+
+                # Annotations
+                for i, v in enumerate(h_marge):
+                    if pd.notna(v) and np.isfinite(v):
+                        ax1.annotate(
+                            f"{v:.1f}%", (labels4[i], v),
+                            textcoords="offset points", xytext=(0, 8),
+                            ha='center', color="#EBCB8B", fontsize=8, fontweight='bold'
+                        )
+                for i, v in enumerate(h_roe):
+                    if pd.notna(v) and np.isfinite(v):
+                        ax2.annotate(
+                            f"{v:.1f}%", (labels4[i], v),
+                            textcoords="offset points", xytext=(0, -12),
+                            ha='center', color="#A3BE8C", fontsize=8, fontweight='bold'
+                        )
+
+                # Légende combinée
+                lines = line1 + line2
+                labs = [l.get_label() for l in lines]
+                ax1.legend(lines, labs, loc="upper left", facecolor="#161B22", edgecolor="none", labelcolor="white")
+
+                ax1.set_title("Marge Nette vs ROE", color="white", fontweight="bold")
+                ax1.grid(True, alpha=0.15)
+                fig.tight_layout()
+                st.pyplot(fig)
+                plt.close(fig)
+
+                # Mini tableau sous le graphique
+                df_hist = pd.DataFrame({
+                    "Marge Nette (%)": [f"{v:.2f}%" if pd.notna(v) else "N/A" for v in h_marge],
+                    "ROE (%)": [f"{v:.2f}%" if pd.notna(v) else "N/A" for v in h_roe],
+                }, index=labels4).T
+                st.dataframe(df_hist, use_container_width=True)
 
     # 5. DIVIDENDES
     with tab_div:
@@ -732,7 +827,8 @@ if ticker_input:
         c1, c2, c3 = st.columns(3)
         c1.metric("Objectif Moyen", f"{info.get('targetMeanPrice', 'N/A')} {devise}")
         c2.metric("Objectif Haut", f"{info.get('targetHighPrice', 'N/A')} {devise}")
-        c3.metric("Recommandation", info.get('recommendationKey', 'N/A').upper())
+        rec = info.get('recommendationKey', 'N/A')
+        c3.metric("Recommandation", rec.upper() if rec else "N/A")
         recos = data_supp.get("recommendations")
         if recos is not None and not recos.empty:
             st.dataframe(recos.tail(10), use_container_width=True)
