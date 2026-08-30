@@ -1,6 +1,6 @@
 """
 Application Web d'Analyse Financière - Version Pro Enrichie
-Format Comptable (M / Mds) + Comparaison + PDF + Dividendes + Analystes
+Format Comptable (M / Mds) + Comparaison + PDF + Dividendes + Analystes + Actualités
 Compatible PC, Tablette et Smartphone
 """
 
@@ -53,10 +53,6 @@ def formater_label_date(col, is_trim=False):
 
 
 def formater_cellule_comptable(val, devise="$", unite="M"):
-    """
-    Formate une valeur comptable.
-    unite: "M" | "Mds" | "brut"
-    """
     if pd.isna(val) or val is None or (isinstance(val, (int, float)) and np.isnan(val)):
         return " - "
     if not isinstance(val, (int, float, np.number)):
@@ -72,7 +68,7 @@ def formater_cellule_comptable(val, devise="$", unite="M"):
         v = val / 1e6
         suffix = f" M {devise}"
         txt = f"{abs(v):,.1f}".replace(",", " ")
-    else:  # brut
+    else:
         txt = f"{abs(val):,.0f}".replace(",", " ")
         suffix = f" {devise}"
 
@@ -82,7 +78,6 @@ def formater_cellule_comptable(val, devise="$", unite="M"):
 
 
 def detecter_unite(df):
-    """Choisit M ou Mds selon la médiane des valeurs absolues non nulles."""
     if df is None or df.empty:
         return "M"
     try:
@@ -91,7 +86,6 @@ def detecter_unite(df):
         if vals.empty:
             return "M"
         mediane = vals.median()
-        # Si la médiane dépasse ~500 M, on passe en milliards
         if mediane >= 5e8:
             return "Mds"
         return "M"
@@ -100,10 +94,6 @@ def detecter_unite(df):
 
 
 def formater_dataframe_comptable(df, devise="$", is_trim=False, unite="auto"):
-    """
-    Formate un DataFrame comptable.
-    Retourne (df_formate, unite_utilisee).
-    """
     if df is None or df.empty:
         return df, "M"
 
@@ -164,6 +154,91 @@ def safe_get(info, key, default=None):
     return val
 
 
+def normaliser_articles(news_raw, max_articles=15):
+    """Normalise les news yfinance (formats variables) en liste de dicts propres."""
+    if not news_raw:
+        return []
+
+    articles = []
+    for item in news_raw:
+        if not isinstance(item, dict):
+            continue
+
+        content = item.get("content") if isinstance(item.get("content"), dict) else item
+
+        titre = (
+            content.get("title")
+            or content.get("headline")
+            or item.get("title")
+            or ""
+        )
+        if not titre:
+            continue
+
+        publisher = None
+        provider = content.get("provider")
+        if isinstance(provider, dict):
+            publisher = provider.get("displayName")
+        publisher = publisher or content.get("publisher") or item.get("publisher") or "Yahoo Finance"
+
+        link = None
+        for key in ("clickThroughUrl", "canonicalUrl"):
+            val = content.get(key)
+            if isinstance(val, dict) and val.get("url"):
+                link = val["url"]
+                break
+        link = link or content.get("link") or item.get("link") or content.get("url") or ""
+
+        ts = (
+            content.get("pubDate")
+            or content.get("displayTime")
+            or item.get("providerPublishTime")
+            or content.get("providerPublishTime")
+        )
+        date_str = ""
+        try:
+            if isinstance(ts, (int, float)):
+                date_str = datetime.utcfromtimestamp(ts).strftime("%d/%m/%Y %H:%M")
+            elif isinstance(ts, str) and ts:
+                date_str = pd.to_datetime(ts).strftime("%d/%m/%Y %H:%M")
+        except Exception:
+            date_str = str(ts) if ts else ""
+
+        summary = (
+            content.get("summary")
+            or content.get("description")
+            or item.get("summary")
+            or ""
+        )
+        if isinstance(summary, str) and len(summary) > 280:
+            summary = summary[:277] + "..."
+
+        thumb = None
+        t = content.get("thumbnail") or item.get("thumbnail")
+        if isinstance(t, dict):
+            resolutions = t.get("resolutions") or t.get("images") or []
+            if resolutions and isinstance(resolutions, list):
+                thumb = resolutions[-1].get("url") or resolutions[0].get("url")
+            else:
+                thumb = t.get("originalUrl") or t.get("url")
+        elif isinstance(t, str):
+            thumb = t
+
+        articles.append({
+            "titre": titre,
+            "publisher": publisher,
+            "link": link,
+            "date": date_str,
+            "summary": summary,
+            "thumb": thumb,
+        })
+
+        if len(articles) >= max_articles:
+            break
+
+    return articles
+
+
 # =========================================================================
 # SIDEBAR
 # =========================================================================
@@ -204,7 +279,6 @@ zoom_cours = st.sidebar.selectbox(
     index=2
 )
 
-# --- Choix de l'unité d'affichage ---
 unite_affiche = st.sidebar.selectbox(
     "Unité des états financiers :",
     ["Auto (recommandé)", "Millions (M)", "Milliards (Mds)", "Brut"],
@@ -263,7 +337,7 @@ def charger_donnees(ticker, zoom):
     return info, hist, fin_a, bs_a, cf_a, fin_t, bs_t, cf_t
 
 
-@st.cache_data(ttl=3600, show_spinner=False)
+@st.cache_data(ttl=1800, show_spinner=False)
 def charger_donnees_supp(ticker):
     entreprise = yf.Ticker(ticker)
     data = {}
@@ -271,6 +345,7 @@ def charger_donnees_supp(ticker):
         ("dividends", lambda: entreprise.dividends),
         ("recommendations", lambda: entreprise.recommendations),
         ("institutional_holders", lambda: entreprise.institutional_holders),
+        ("news", lambda: entreprise.news),
     ]:
         try:
             data[key] = func()
@@ -444,6 +519,7 @@ if not ticker_input:
 try:
     with st.spinner(f"Chargement des données pour {ticker_input}..."):
         info, hist, fin_a, bs_a, cf_a, fin_t, bs_t, cf_t = charger_donnees(ticker_input, zoom_cours)
+        data_supp = charger_donnees_supp(ticker_input)
 
     if not info or (safe_get(info, 'symbol') is None and safe_get(info, 'shortName') is None):
         st.error(f"❌ Ticker '{ticker_input}' introuvable ou données indisponibles.")
@@ -513,14 +589,28 @@ try:
             for a in alertes:
                 st.info(a)
 
+    # --- Aperçu actualités ---
+    with st.expander("📰 Dernières actualités (aperçu)", expanded=False):
+        _news_preview = normaliser_articles(data_supp.get("news"), max_articles=3)
+        if _news_preview:
+            for a in _news_preview:
+                if a["link"]:
+                    st.markdown(f"- [{a['titre']}]({a['link']}) · _{a['publisher']}_")
+                else:
+                    st.markdown(f"- {a['titre']} · _{a['publisher']}_")
+        else:
+            st.caption("Pas d'actualité récente.")
+
     # --- Onglets ---
-    tab_cours, tab_res, tab_bilan, tab_ratios, tab_div, tab_analystes, tab_compare, tab_raw = st.tabs([
+    (tab_cours, tab_res, tab_bilan, tab_ratios, tab_div,
+     tab_analystes, tab_news, tab_compare, tab_raw) = st.tabs([
         "📈 Cours & Volume",
         "📊 Revenus & Marges",
         "🏦 Bilan & Trésorerie",
         "💡 Ratios",
         "💵 Dividendes",
         "🎯 Analystes",
+        "📰 Actualités",
         "🔍 Comparaison",
         "📋 Données Brutes"
     ])
@@ -645,7 +735,6 @@ try:
             st.pyplot(fig)
             plt.close(fig)
 
-            # --- Compte de résultat détaillé (formaté M/Mds) ---
             st.markdown("### 📄 Compte de Résultat Détaillé")
             lignes_cr = [
                 ("Chiffre d'Affaires", ['Total Revenue', 'Revenue']),
@@ -734,7 +823,6 @@ try:
             st.pyplot(fig)
             plt.close(fig)
 
-            # --- Bilan résumé formaté ---
             st.markdown("### 🏦 Bilan Résumé")
             lignes_bs = [
                 ("Total Actifs", ['Total Assets', 'TotalAssets']),
@@ -844,18 +932,16 @@ try:
                 st.write(desc)
 
     # =====================================================================
-    # ONGLET DIVIDENDES (corrigé .last())
+    # ONGLET DIVIDENDES
     # =====================================================================
     with tab_div:
         st.subheader("💵 Historique des Dividendes")
-        data_supp = charger_donnees_supp(ticker_input)
         divs = data_supp.get("dividends")
         if divs is not None and not divs.empty:
             col1, col2, col3 = st.columns(3)
             col1.metric("Nombre de versements", len(divs))
             col2.metric("Dernier dividende", f"{divs.iloc[-1]:.4f} {devise}")
 
-            # --- Correction Pandas : plus de .last() ---
             try:
                 tz = divs.index.tz
                 date_limite = pd.Timestamp.now(tz=tz) - pd.Timedelta(days=365)
@@ -923,7 +1009,6 @@ try:
         else:
             st.info("Prévisions d'analystes non disponibles.")
 
-        data_supp = charger_donnees_supp(ticker_input)
         recos = data_supp.get("recommendations")
         if recos is not None and not recos.empty:
             st.markdown("### 📊 Historique des recommandations")
@@ -935,6 +1020,79 @@ try:
             st.dataframe(holders, use_container_width=True)
         else:
             st.info("Données actionnaires non disponibles.")
+
+    # =====================================================================
+    # ONGLET ACTUALITÉS
+    # =====================================================================
+    with tab_news:
+        st.subheader(f"📰 Actualités — {nom_entreprise}")
+        st.caption("Source : Yahoo Finance · cache 30 minutes")
+
+        articles = normaliser_articles(data_supp.get("news"), max_articles=12)
+
+        if not articles:
+            st.info(
+                "Aucune actualité disponible pour ce ticker pour le moment. "
+                "Cela arrive parfois sur certains titres européens ou peu suivis."
+            )
+        else:
+            col_f1, col_f2 = st.columns([2, 1])
+            with col_f1:
+                recherche = st.text_input(
+                    "🔎 Filtrer par mot-clé",
+                    placeholder="ex: earnings, dividend, CEO..."
+                )
+            with col_f2:
+                nb_affiches = st.selectbox("Nombre d'articles", [5, 8, 12], index=1)
+
+            if recherche:
+                q = recherche.lower().strip()
+                articles = [
+                    a for a in articles
+                    if q in a["titre"].lower()
+                    or q in (a["summary"] or "").lower()
+                    or q in a["publisher"].lower()
+                ]
+
+            articles = articles[:nb_affiches]
+
+            if not articles:
+                st.warning("Aucun article ne correspond à ce filtre.")
+            else:
+                for art in articles:
+                    with st.container():
+                        if art.get("thumb"):
+                            c_img, c_txt = st.columns([1, 4])
+                            with c_img:
+                                try:
+                                    st.image(art["thumb"], use_container_width=True)
+                                except Exception:
+                                    st.write("🖼️")
+                            txt_container = c_txt
+                        else:
+                            txt_container = st.container()
+
+                        with txt_container:
+                            if art["link"]:
+                                st.markdown(f"### [{art['titre']}]({art['link']})")
+                            else:
+                                st.markdown(f"### {art['titre']}")
+
+                            meta = []
+                            if art["publisher"]:
+                                meta.append(f"**{art['publisher']}**")
+                            if art["date"]:
+                                meta.append(art["date"])
+                            if meta:
+                                st.caption(" · ".join(meta))
+
+                            if art["summary"]:
+                                st.write(art["summary"])
+
+                            if art["link"]:
+                                st.markdown(f"[Lire l'article ↗]({art['link']})")
+
+                        st.divider()
 
     # =====================================================================
     # ONGLET COMPARAISON
@@ -994,7 +1152,7 @@ try:
                 st.warning("Aucune donnée à comparer.")
 
     # =====================================================================
-    # ONGLET DONNÉES BRUTES (formaté M / Mds)
+    # ONGLET DONNÉES BRUTES
     # =====================================================================
     with tab_raw:
         label_map = {"M": "Millions (M)", "Mds": "Milliards (Mds)", "brut": "Valeurs brutes"}
