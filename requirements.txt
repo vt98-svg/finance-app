@@ -1,6 +1,7 @@
 streamlit
 yfinance
 pandas
-matplotlib
 numpy
+matplotlib
 openpyxl
+reportlab
